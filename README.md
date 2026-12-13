@@ -25,7 +25,7 @@
 
 ## ✨ What it does
 
-RoboWareSim is a real-time **3D warehouse simulation** of a 100 × 70 m warehouse with **20 autonomous mobile robots**, four zones, conveyors, packing stations, chargers and virtual CCTV. A deterministic simulation engine drives every robot through a full state machine (pick → transport → deliver, low-battery hand-off, obstacle re-planning); a Fleet Manager assigns tasks with **explainable scoring**; an AI layer watches the same state to **explain**, **perceive** and **predict**.
+RoboWareSim is a real-time **3D warehouse simulation** of a 100 × 70 m warehouse with **5–40 configurable autonomous mobile robots** (20 by default), four zones, conveyors, packing stations, chargers and virtual CCTV. A deterministic simulation engine drives every robot through a full state machine (pick → transport → deliver, low-battery hand-off, obstacle re-planning); a Fleet Manager assigns tasks with **tunable, explainable scoring**; an AI layer watches the same state to **explain**, **perceive** and **predict**.
 
 It runs on a laptop with an integrated GPU — no RTX, no ROS, no cloud required.
 
@@ -33,7 +33,11 @@ It runs on a laptop with an integrated GPU — no RTX, no ROS, no cloud required
 |---|---|
 | 🏭 **3D Digital Twin** | React Three Fiber scene from a single `warehouse_layout.json`: instanced racks, AMRs with live A* paths, zone overlays, virtual CCTV, map / traffic / heatmap views. Quality tiers for integrated GPUs. |
 | 🤖 **Robot fleet simulation** | Deterministic 100 ms tick engine: FSM, 8-direction A* on a traffic-weighted grid, cell reservation with deadlock breakers, battery model with charger scheduling, conveyors that actually bottleneck stations. |
-| 🧠 **Explainable Fleet Manager** | Every assignment shows the selected robot's reasons (distance, battery, workload, congestion, health) and why each rejected candidate lost. |
+| 🧠 **Explainable & Tunable Fleet Manager** | Switch between **Balanced**, **Nearest**, **Battery 1st**, **Low Congestion**, or **Custom** weight sliders (`distance`, `battery`, `workload`, `congestion`, `health`), and see why the selected robot won and why candidates lost. |
+| 🎛 **Dynamic Fleet Scaling** | Resize the active fleet live between **5 and 40 AMRs** to study throughput saturation vs. aisle congestion. |
+| 🗺 **Interactive Layout Editor** | Click any walkable Floor 1 cell in the 2D Layout drawer to place or clear live barrier blocks—rendered in 3D with immediate A* replanning. |
+| ⏪ **Timeline Replay Scrubber** | Scrub backward/forward through up to 60 seconds of rolling simulation history (`-1s` / `+1s` / slider) to inspect how bottlenecks formed, then return to Live. |
+| 📈 **Live Analytics Trends** | Real-time sparkline charts in AI Ops tracking Throughput (`tasks/min`), Congestion (`%`), and Fleet Avg Battery (`%`). |
 | ⚡ **Scenario injection** | Robot failure, low battery, conveyor stop, human intrusion (zone block + re-route), traffic congestion, camera outage, demand burst — one click each, all reversible. |
 | 🔮 **What-if simulation** | Clone the live twin, inject, run 1–10 min, compare 12 metrics against a baseline with the same random seed. Optionally replay across up to 5 seeds for a multi-seed range (min/median/max per KPI — the model's internal variability, not a statistical prediction interval), and diff the two event streams tick by tick to pinpoint the first divergence. The live system is never touched. |
 | 💬 **AI Operations Copilot** | Ask "Why is throughput dropping?" — the answer is grounded in the live state and cites robots / tasks / events you can click. LLM optional (see [AI modes](#-ai-modes)). |
@@ -68,7 +72,7 @@ Try injecting scenarios from the ⚡ panel — from normal operation to a compou
 
 ## 🧩 AI modes
 
-The AI layer never needs a key to run. Set `OPENAI_API_KEY` in `backend/.env` (see `.env.example`) to switch from demo mode to live models:
+The AI layer never needs a key to run. Set `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, or `OLLAMA_BASE_URL` (with `AI_PROVIDER=auto|openai|gemini|groq|ollama|demo`) in `backend/.env` (see `.env.example`) to switch from demo mode to live models:
 
 | | Demo mode (default, no key) | LLM mode |
 |---|---|---|
@@ -98,9 +102,10 @@ RoboWareSim/
 ## 🧪 Tests
 
 ```bash
-cd backend && python -m pytest -q      # 52 tests: PRNG parity, A*, 20-min stress (no collisions < 0.5 m), determinism, lifts,
-                                        #           low battery, intrusion, gridlock-free compound failure, WS/REST, AI, What-if
-cd frontend && npm test                 # 32 tests: same engine contract in TypeScript
+cd backend && python -m pytest -q      # 54 tests: PRNG parity, A*, 20-min stress (no collisions < 0.5 m), determinism, lifts,
+                                        #           low battery, intrusion, gridlock-free compound failure, WS/REST, AI, What-if,
+                                        #           dispatch strategies, dynamic fleet sizing, custom layout blocks
+cd frontend && npm test                 # 33 tests: same engine contract in TypeScript
 ```
 
 ## ☁️ Deployment (Render + Vercel)
@@ -127,8 +132,9 @@ The hosted demo is deliberately a **single shared simulation** — every visitor
 
 Reads (`/api/state`, `/api/health`, …) are never limited. `TWIN_RATE_LIMIT=0` switches the limiter off for local development. The UI is built for desktop (best ≥ 1280 px, usable from 1024 px); narrower screens get a notice instead of an unreadable 0.25× layout, and the simulation is not started behind it. Audit history lives in SQLite on the instance and resets when the free-tier instance is replaced.
 
-## 📚 Data & acknowledgements
+## 📚 Data, attribution & license
 
+- **Upstream Attribution:** RoboWareSim is built upon [**WareTwin**](https://github.com/WayneChou-bot/WareTwin) by **Wayne Chou** (MIT License, © 2026 Wayne Chou). Extended in this repository with tunable dispatch strategies & weight sliders, dynamic fleet sizing (5–40 AMRs), live analytics trend charts, multi-provider AI (`OpenAI / Gemini / Groq / Ollama`), an interactive Floor 1 layout editor, and a timeline replay scrubber.
 - The warehouse layout is **synthetic**, generated by `docs/layout/gen_layout.py`; no third-party map or open dataset is used.
 - Fonts: [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) via Google Fonts (SIL OFL 1.1).
 - Built with [Three.js](https://threejs.org) · [React Three Fiber](https://docs.pmnd.rs/react-three-fiber) · [drei](https://github.com/pmndrs/drei) · [zustand](https://github.com/pmndrs/zustand) · [FastAPI](https://fastapi.tiangolo.com) · [Pydantic](https://docs.pydantic.dev) · [OpenAI Python SDK](https://github.com/openai/openai-python) — all MIT/BSD/Apache licensed.
