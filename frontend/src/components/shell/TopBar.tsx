@@ -14,6 +14,9 @@ export function TopBar() {
   const alerts = useStore((s) => s.twin.alerts);
   const quality = useStore((s) => s.quality);
   const setQuality = useStore((s) => s.setQuality);
+  const replayBuffer = useStore((s) => s.replayBuffer);
+  const replayIndex = useStore((s) => s.replayIndex);
+  const setReplayIndex = useStore((s) => s.setReplayIndex);
   const unack = Object.values(alerts).filter((a) => !a.acknowledged).length;
   const simDate = "2026/05/20";
   return (
@@ -40,6 +43,15 @@ export function TopBar() {
         <button className={"tb-btn" + (drawer === "scenarios" ? " on" : "")} onClick={() => setDrawer("scenarios")} title="Failure injection">{Icon.bolt}<span>Scenarios</span></button>
         <button className={"tb-btn" + (drawer === "ops" ? " on" : "")} onClick={() => setDrawer("ops")} title="AI Operations: KPI + explainable decisions">{Icon.brain}<span>AI Ops</span></button>
         <button className={"tb-btn" + (drawer === "whatif" ? " on" : "")} onClick={() => setDrawer("whatif")} title="What-if simulation: clone the twin, inject, compare KPI">{Icon.fork}<span>What-if</span></button>
+        <button className={"tb-btn" + (drawer === "layout" ? " on" : "")} onClick={() => setDrawer("layout")} title="Interactive Layout Editor (block/unblock Floor 1 cells)"><span>Layout</span></button>
+        <button
+          className={"tb-btn" + (replayIndex !== null ? " on" : "")}
+          disabled={replayBuffer.length < 2}
+          onClick={() => setReplayIndex(replayIndex === null ? Math.max(0, replayBuffer.length - 1) : null)}
+          title="Scrub backward through recent simulation history"
+        >
+          <span>{replayIndex !== null ? "Live" : "Replay"}</span>
+        </button>
         <div className="vsep" />
         <button className="icon-btn" title="Audit log" onClick={() => setModal("audit")}>{Icon.bell}{unack > 0 && <span className="dot">{unack}</span>}</button>
         <button className="icon-btn" title={`Render quality: ${quality} (click to cycle)`} onClick={() => setQuality(quality === "low" ? "medium" : quality === "medium" ? "high" : "low")}>{Icon.gear}</button>

@@ -1,10 +1,11 @@
 import { useMemo } from "react";
 import * as THREE from "three";
-import { layout } from "../../state/store";
+import { layout, useStore } from "../../state/store";
 
 /** Floor, outer walls, columns, roof trusses, dock doors, and lights */
 export function WarehouseShell({ lite = false }: { lite?: boolean }) {
   const { width: W, depth: D, height: H } = layout.size;
+  const customBlocked = useStore((s) => s.twin.sim.custom_blocked ?? []);
   const floorTex = useMemo(() => {
     const c = document.createElement("canvas"); c.width = c.height = 512;
     const g = c.getContext("2d")!;
@@ -39,6 +40,13 @@ export function WarehouseShell({ lite = false }: { lite?: boolean }) {
         <planeGeometry args={[W, D]} />
         <meshStandardMaterial map={floorTex} roughness={0.85} metalness={0.15} />
       </mesh>
+      {/* Custom blocked layout cells */}
+      {customBlocked.map(([c, r]) => (
+        <mesh key={`${c},${r}`} position={[c + 0.5, 0.45, r + 0.5]}>
+          <boxGeometry args={[0.92, 0.9, 0.92]} />
+          <meshStandardMaterial color="#f59e0b" roughness={0.6} metalness={0.2} />
+        </mesh>
+      ))}
       {/* Aisle markings */}
       {aisleLines.map(([x0, z0, x1, z1], i) => {
         const len = Math.hypot(x1 - x0, z1 - z0);

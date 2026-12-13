@@ -10,6 +10,8 @@ import { ScenariosDrawer } from "./components/ops/ScenariosDrawer";
 import { OpsDrawer } from "./components/ops/OpsDrawer";
 import { Modals } from "./components/ops/Modals";
 import { WhatIfDrawer } from "./components/ops/WhatIfDrawer";
+import { LayoutDrawer } from "./components/ops/LayoutDrawer";
+import { ReplayBar } from "./components/ops/ReplayBar";
 
 /**
  * Layout is designed for a 1536×860 CSS px baseline; smaller viewports scale down proportionally so all panels remain visible
@@ -88,6 +90,8 @@ function Console() {
       <ScenariosDrawer />
       <OpsDrawer />
       <WhatIfDrawer />
+      <LayoutDrawer />
+      <ReplayBar />
       <Modals />
       <Notice />
     </div>

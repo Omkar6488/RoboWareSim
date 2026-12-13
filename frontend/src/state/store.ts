@@ -57,11 +57,16 @@ interface Store {
   /** Selected lift (right panel shows Lift panel; mutually exclusive with selectedRobot) */
   selectedLift: string | null;
   selectLift: (id: string | null) => void;
-  drawer: null | "scenarios" | "ops" | "whatif";
-  setDrawer: (d: null | "scenarios" | "ops" | "whatif") => void;
+  drawer: null | "scenarios" | "ops" | "whatif" | "layout";
+  setDrawer: (d: null | "scenarios" | "ops" | "whatif" | "layout") => void;
   /** Latest What-if result (returned by backend, includes extra window comparison data outside schema) */
   whatif: unknown | null;
   setWhatIf: (r: unknown | null) => void;
+  kpiHistory: Array<{ tick: number; throughput: number; congestionPct: number; waitS: number; batteryPct: number }>;
+  replayBuffer: TwinState[];
+  replayIndex: number | null;
+  liveTwin: TwinState | null;
+  setReplayIndex: (idx: number | null) => void;
 }
 
 /** Empty initial TwinState (replaced by engine snapshot immediately after runner mounts) */
@@ -111,7 +116,52 @@ export const useStore = create<Store>((set) => ({
   toggleLabels: () => set((s) => ({ showLabels: !s.showLabels })),
   focus: (focusTarget) => set({ focusTarget }),
   setActiveCamera: (activeCamera) => set({ activeCamera }),
-  setTwin: (twin) => set({ twin }),
+  kpiHistory: [],
+  replayBuffer: [],
+  replayIndex: null,
+  liveTwin: null,
+  setReplayIndex: (idx) => set((st) => {
+    if (idx === null) {
+      return { replayIndex: null, twin: st.liveTwin ?? st.twin, liveTwin: null };
+    }
+    const clamped = Math.max(0, Math.min(st.replayBuffer.length - 1, idx));
+    if (!st.replayBuffer.length) return { replayIndex: null };
+    return {
+      replayIndex: clamped,
+      liveTwin: st.liveTwin ?? st.twin,
+      twin: st.replayBuffer[clamped],
+    };
+  }),
+  setTwin: (twin) => set((st) => {
+    const t = twin.sim.tick;
+    const prev = st.kpiHistory;
+    const last = prev.length ? prev[prev.length - 1].tick : -1;
+    let nextHist = prev;
+    if (t === 0 || t < last || prev.length === 0 || t - last >= 20) {
+      const robots = Object.values(twin.robots);
+      const batteryPct = robots.length ? Math.round((robots.reduce((a, r) => a + r.battery, 0) / robots.length) * 10) / 10 : 0;
+      const sample = {
+        tick: t,
+        throughput: twin.kpi.operation.throughput_per_min,
+        congestionPct: Math.round(twin.kpi.efficiency.congestion_index * 1000) / 10,
+        waitS: twin.kpi.efficiency.avg_wait_time_s,
+        batteryPct,
+      };
+      nextHist = (t === 0 || t < last) ? [sample] : [...prev.slice(-59), sample];
+    }
+
+    const rPrev = st.replayBuffer;
+    const rLast = rPrev.length ? rPrev[rPrev.length - 1].sim.tick : -1;
+    let nextReplay = rPrev;
+    if (t === 0 || t < rLast || rPrev.length === 0 || t - rLast >= 10) {
+      nextReplay = (t === 0 || t < rLast) ? [twin] : [...rPrev.slice(-59), twin];
+    }
+
+    if (st.replayIndex !== null) {
+      return { liveTwin: twin, kpiHistory: nextHist, replayBuffer: nextReplay };
+    }
+    return { twin, kpiHistory: nextHist, replayBuffer: nextReplay };
+  }),
 }));
 
 /** Status -> color, shared across the whole app */
