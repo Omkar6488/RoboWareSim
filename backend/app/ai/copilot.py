@@ -14,8 +14,9 @@ import re
 from typing import Any
 
 from .context import summarize_state
+from .provider import parse_json_content, resolve_ai_provider
 
-SYSTEM_PROMPT = """You are the AI Operations Copilot of an autonomous warehouse digital twin (20 AMRs, 4 zones A-D, 3 conveyors, packing/sorting stations, 6 chargers).
+SYSTEM_PROMPT = """You are the AI Operations Copilot of an autonomous warehouse simulator (5-40 AMRs, 4 zones A-D, 3 conveyors, packing/sorting stations, 6 chargers).
 You receive a JSON snapshot of the live twin state and a question from the operations manager.
 Rules:
 - Answer from the snapshot only. Never invent robots, tasks, zones or numbers that are not in it.
@@ -42,36 +43,25 @@ REPLY_SCHEMA = {
 }
 
 
-def _client():
-    key = os.environ.get("OPENAI_API_KEY")
-    if not key:
-        return None
-    try:
-        from openai import OpenAI
-        return OpenAI(api_key=key, base_url=os.environ.get("OPENAI_BASE_URL") or None, timeout=30)
-    except Exception:
-        return None
-
-
 def ask_llm(question: str, S: dict[str, Any]) -> dict[str, Any] | None:
-    client = _client()
-    if client is None:
+    cfg = resolve_ai_provider()
+    if cfg is None:
         return None
     snapshot = summarize_state(S)
-    model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-    resp = client.chat.completions.create(
-        model=model,
+    fmt = {"type": "json_schema", "json_schema": REPLY_SCHEMA} if cfg.supports_json_schema else {"type": "json_object"}
+    resp = cfg.client.chat.completions.create(
+        model=cfg.text_model,
         temperature=0.2,
-        response_format={"type": "json_schema", "json_schema": REPLY_SCHEMA},
+        response_format=fmt,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + "\nRespond with valid JSON matching {text, citations, confidence}."},
             {"role": "user", "content": f"TWIN SNAPSHOT (JSON):\n{json.dumps(snapshot, ensure_ascii=False)}\n\nQUESTION: {question}"},
         ],
     )
-    data = json.loads(resp.choices[0].message.content or "{}")
+    data = parse_json_content(resp.choices[0].message.content)
     ids = set(_all_ids(snapshot))
     data["citations"] = [c for c in data.get("citations", []) if c in ids]
-    data["model"] = model
+    data["model"] = f"{cfg.provider}:{cfg.text_model}"
     return data
 
 

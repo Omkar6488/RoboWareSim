@@ -69,3 +69,29 @@ def test_copilot_and_vlm_endpoints():
             else:
                 raise AssertionError("no COPILOT_REPLY")
         server.paused = True
+
+
+def test_multi_provider_resolution(monkeypatch):
+    from app.ai.provider import resolve_ai_provider
+    for k in ("AI_PROVIDER", "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "OLLAMA_BASE_URL"):
+        monkeypatch.delenv(k, raising=False)
+    assert resolve_ai_provider() is None
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-...")  # placeholder ignored
+    assert resolve_ai_provider() is None
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test-key")
+    cfg = resolve_ai_provider()
+    assert cfg is not None and cfg.provider == "gemini" and cfg.text_model == "gemini-2.5-flash"
+
+    monkeypatch.setenv("AI_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test-key")
+    cfg = resolve_ai_provider()
+    assert cfg is not None and cfg.provider == "groq" and not cfg.supports_json_schema
+
+    monkeypatch.setenv("AI_PROVIDER", "ollama")
+    cfg = resolve_ai_provider()
+    assert cfg is not None and cfg.provider == "ollama" and cfg.text_model == "llama3.2"
+
+    monkeypatch.setenv("AI_PROVIDER", "demo")
+    assert resolve_ai_provider() is None

@@ -15,6 +15,7 @@ import os
 from typing import Any
 
 from .context import robots_near
+from .provider import parse_json_content, resolve_ai_provider
 
 SYSTEM_PROMPT = """You are a safety perception model watching a CCTV frame from inside an automated warehouse.
 The scene is a 3D simulation: orange rack shelving with cardboard boxes, grey floor with yellow lane lines, small white/black autonomous mobile robots (AMRs) about 1.3 m long, conveyors, and occasionally a human worker wearing a yellow/green hi-vis vest and a yellow hard hat.
@@ -40,37 +41,26 @@ OBS_SCHEMA = {
 }
 
 
-def _client():
-    key = os.environ.get("OPENAI_API_KEY")
-    if not key:
-        return None
-    try:
-        from openai import OpenAI
-        return OpenAI(api_key=key, base_url=os.environ.get("OPENAI_BASE_URL") or None, timeout=30)
-    except Exception:
-        return None
-
-
 def observe_llm(camera_id: str, zone: str, image_b64: str, hint: dict[str, Any]) -> dict[str, Any] | None:
-    client = _client()
-    if client is None:
+    cfg = resolve_ai_provider()
+    if cfg is None:
         return None
-    model = os.environ.get("OPENAI_VISION_MODEL", os.environ.get("OPENAI_MODEL", "gpt-4o-mini"))
     if not image_b64.startswith("data:"):
         image_b64 = "data:image/jpeg;base64," + image_b64
-    resp = client.chat.completions.create(
-        model=model, temperature=0,
-        response_format={"type": "json_schema", "json_schema": OBS_SCHEMA},
+    fmt = {"type": "json_schema", "json_schema": OBS_SCHEMA} if cfg.supports_json_schema else {"type": "json_object"}
+    resp = cfg.client.chat.completions.create(
+        model=cfg.vision_model, temperature=0,
+        response_format=fmt,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + "\nRespond with valid JSON matching {event, severity, blocked, confidence, bbox, description}."},
             {"role": "user", "content": [
                 {"type": "text", "text": f"Camera {camera_id}, Zone {zone}. Telemetry hint (may be stale): {json.dumps(hint)}. Analyse the frame."},
                 {"type": "image_url", "image_url": {"url": image_b64, "detail": "low"}},
             ]},
         ],
     )
-    data = json.loads(resp.choices[0].message.content or "{}")
-    data["raw"] = f"{model}: {data.get('description', '')}"
+    data = parse_json_content(resp.choices[0].message.content)
+    data["raw"] = f"{cfg.provider}:{cfg.vision_model}: {data.get('description', '')}"
     return data
 
 
