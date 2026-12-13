@@ -1,0 +1,6 @@
+# Standardize on LF (avoids CRLF warnings on every git add on Windows; editors follow .editorconfig / defaults)
+* text=auto eol=lf
+*.png binary
+*.gif binary
+*.jpg binary
+*.ico binary

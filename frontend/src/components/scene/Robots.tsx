@@ -1,0 +1,197 @@
+import { useMemo, useRef } from "react";
+import { useFrame } from "@react-three/fiber";
+import { Html, Line } from "@react-three/drei";
+import * as THREE from "three";
+import { STATUS_COLOR, useStore } from "../../state/store";
+import { FLOOR_ELEV } from "./Mezzanine";
+import type { RobotState } from "../../schema/twin_state";
+
+/** Procedural AMR model: chassis, dark top cover, 4 wheels, front blue light bar, status light; box on top when carrying cargo */
+export function RobotMesh({ r, selected, onSelect, showLabel, lite, smooth = true }: { r: RobotState; selected: boolean; onSelect: () => void; showLabel: boolean; lite?: boolean; smooth?: boolean }) {
+  const color = STATUS_COLOR[r.status];
+  const ringRef = useRef<THREE.Mesh>(null!);
+  const lampRef = useRef<THREE.MeshBasicMaterial>(null!);
+  const groupRef = useRef<THREE.Group>(null!);
+  const wheelsRef = useRef<THREE.Group>(null!);
+  // ⚠ round-9 root-cause fix: transform must only be given an initial value on mount (stable reference).
+  // Writing position={[r.position[0], FLOOR_ELEV[r.floor], ...]} directly changes props every tick,
+  // so every React re-render (10 Hz) overwrites useFrame's smoothed transform back to "raw coords + FLOOR_ELEV(floor)".
+  // While riding a lift, floor differs from actual height (floor flips only on exit), causing it to snap to the wrong height every 100 ms and get pulled back by useFrame
+  // — that was the source of jagged jitter during lift travel and exit. Initial height must also be lift-aware (no snap from wrong floor on remount).
+  const init = useRef<{ p: [number, number, number]; h: number } | null>(null);
+  if (!init.current) {
+    const L0 = r.lift_id ? useStore.getState().twin.lifts[r.lift_id] : null;
+    init.current = { p: [r.position[0], L0 ? L0.y : FLOOR_ELEV[r.floor] ?? 0, r.position[2]], h: -r.heading };
+  }
+  // Simulation updates position at 10 Hz, rendering at 60 Hz: exponentially smooth toward target so movement doesn't step cell-by-cell
+  useFrame(({ clock }, dt) => {
+    const g = groupRef.current;
+    if (g) {
+      const k = smooth ? 1 - Math.pow(0.0005, dt) : 1;
+      g.position.x += (r.position[0] - g.position.x) * k;
+      g.position.z += (r.position[2] - g.position.z) * k;
+      // Height: follow authoritative backend platform height while riding a lift (Spec §11.2), otherwise snap to floor elevation
+      const st = useStore.getState();
+      const lift = r.lift_id ? st.twin.lifts[r.lift_id] : null;
+      const explode = !lite && st.activeFloor === "exploded" && r.floor === 2 && !r.lift_id ? 5 : 0;   // lite (CCTV) scene floor doesn't lift, so robots must not lift either
+
+      const ty = (lift ? lift.y : FLOOR_ELEV[r.floor] ?? 0) + explode;
+      // Smoothing factor during lift ride must exactly match Mezzanine platform's k (1 - 0.02^dt):
+      // both track the same lift.y from the same initial height -> frame-by-frame trajectories match, so the robot "sticks" to the platform without leading/lagging or looking like it's falling
+      const ky = lift ? 1 - Math.pow(0.02, dt) : smooth ? 1 - Math.pow(0.25, dt) : 1;
+      g.position.y += (ty - g.position.y) * ky;
+      let dh = -r.heading - g.rotation.y; while (dh > Math.PI) dh -= 2 * Math.PI; while (dh < -Math.PI) dh += 2 * Math.PI;
+      g.rotation.y += dh * k;
+      if (wheelsRef.current && r.velocity > 0.05) wheelsRef.current.rotation.z -= (r.velocity / 0.12) * dt;
+    }
+    if (ringRef.current) { const s = 1 + Math.sin(clock.elapsedTime * 3) * 0.08; ringRef.current.scale.set(s, s, s); }
+    if (lampRef.current && (r.status === "ERROR" || r.status === "WARNING")) lampRef.current.opacity = 0.5 + Math.sin(clock.elapsedTime * 8) * 0.5;
+  });
+  const loaded = r.load.current > 0;
+  return (
+    <group ref={groupRef} position={init.current.p} rotation-y={init.current.h}>
+      <group onClick={(e) => { e.stopPropagation(); onSelect(); }} onPointerOver={() => (document.body.style.cursor = "pointer")} onPointerOut={() => (document.body.style.cursor = "")}>
+        {/* Chassis */}
+        <mesh position={[0, 0.22, 0]} castShadow>
+          <boxGeometry args={[0.95, 0.32, 0.68]} />
+          <meshStandardMaterial color="#d7dce6" roughness={0.35} metalness={0.5} />
+        </mesh>
+        {/* Black top cover */}
+        <mesh position={[0, 0.42, 0]} castShadow>
+          <boxGeometry args={[0.8, 0.1, 0.58]} />
+          <meshStandardMaterial color="#111827" roughness={0.5} metalness={0.3} />
+        </mesh>
+        {/* Lifting platform */}
+        <mesh position={[0, 0.5, 0]}>
+          <cylinderGeometry args={[0.3, 0.3, 0.06, 20]} />
+          <meshStandardMaterial color="#1f2937" roughness={0.6} metalness={0.4} />
+        </mesh>
+        {/* Front light bar */}
+        <mesh position={[0.485, 0.22, 0]}>
+          <boxGeometry args={[0.02, 0.08, 0.5]} />
+          <meshBasicMaterial color="#60a5fa" />
+        </mesh>
+        {/* Yellow/black hazard strip */}
+        {[-0.35, 0.35].map((z) => (
+          <mesh key={z} position={[0, 0.1, z]}>
+            <boxGeometry args={[0.95, 0.06, 0.02]} />
+            <meshBasicMaterial color="#facc15" />
+          </mesh>
+        ))}
+        {/* Wheels */}
+        <group ref={wheelsRef}>
+          {[[-0.32, -0.32], [0.32, -0.32], [-0.32, 0.32], [0.32, 0.32]].map(([x, z], i) => (
+            <mesh key={i} position={[x, 0.12, z]} rotation-x={Math.PI / 2}>
+              <cylinderGeometry args={[0.12, 0.12, 0.1, 14]} />
+              <meshStandardMaterial color="#0f172a" roughness={0.9} />
+            </mesh>
+          ))}
+        </group>
+        {/* Status light */}
+        <mesh position={[-0.33, 0.5, 0]}>
+          <sphereGeometry args={[0.07, 10, 10]} />
+          <meshBasicMaterial ref={lampRef} color={color} transparent />
+        </mesh>
+        {/* Cargo box */}
+        {loaded && (
+          <mesh position={[0, 0.85, 0]} castShadow>
+            <boxGeometry args={[0.78, 0.6, 0.62]} />
+            <meshStandardMaterial color="#c49a6c" roughness={0.9} />
+          </mesh>
+        )}
+      </group>
+      {/* Phase 7: Virtual LiDAR visualization (when selected: 270° sector + rays to obstacles; red front arc on any robot stopped by perception) */}
+      {!lite && selected && <PerceptionGizmo r={r} />}
+      {!lite && !selected && r.perception?.state === "STOPPED" && (
+        <mesh position={[0, 0.03, 0]} rotation-x={-Math.PI / 2}><ringGeometry args={[0.95, 1.12, 24, 1, -Math.PI / 6, Math.PI / 3]} /><meshBasicMaterial color="#ef4444" transparent opacity={0.9} side={THREE.DoubleSide} /></mesh>
+      )}
+      {/* Ground halo */}
+      <mesh ref={ringRef} position={[0, 0.02, 0]} rotation-x={-Math.PI / 2}>
+        <ringGeometry args={[0.58, 0.74, 40]} />
+        <meshBasicMaterial color={selected ? "#60a5fa" : color} transparent opacity={selected ? 0.9 : 0.45} side={THREE.DoubleSide} />
+      </mesh>
+      {selected && <mesh position={[0, 0.015, 0]} rotation-x={-Math.PI / 2}><circleGeometry args={[1.1, 40]} /><meshBasicMaterial color="#3b82f6" transparent opacity={0.18} /></mesh>}
+      {!lite && (r.status === "ERROR") && <pointLight position={[0, 1, 0]} color="#ef4444" intensity={4} distance={5} />}
+      {showLabel && (
+        <Html position={[0, 1.5, 0]} zIndexRange={[10, 0]}>
+          <div className={"lbl" + (selected ? " sel" : r.status === "ERROR" ? " err" : r.status === "CHARGING" ? " chg" : "")} onClick={(e) => { e.stopPropagation(); onSelect(); }}>
+            {r.status === "ERROR" ? "⚠ " : ""}{r.id}
+          </div>
+        </Html>
+      )}
+    </group>
+  );
+}
+
+const PERC_COLOR = { CLEAR: "#22d3ee", SLOWING: "#f59e0b", STOPPED: "#ef4444", OFF: "#475569" } as const;
+/** Perception layer for selected robot: 270° / 4 m sector (color = perception status), front clearance line, rays to each obstacle (red = blocking dynamic obstacle) */
+function PerceptionGizmo({ r }: { r: RobotState }) {
+  const P = r.perception; if (!P) return null;
+  const col = PERC_COLOR[P.state];
+  const range = 4;
+  return (
+    <group>
+      <mesh position={[0, 0.025, 0]} rotation-x={-Math.PI / 2}>
+        <ringGeometry args={[0.7, range, 48, 1, -Math.PI * 0.75, Math.PI * 1.5]} />
+        <meshBasicMaterial color={col} transparent opacity={P.state === "STOPPED" ? 0.16 : 0.09} side={THREE.DoubleSide} depthWrite={false} />
+      </mesh>
+      <mesh position={[0, 0.03, 0]} rotation-x={-Math.PI / 2}>
+        <ringGeometry args={[range - 0.05, range, 48, 1, -Math.PI * 0.75, Math.PI * 1.5]} />
+        <meshBasicMaterial color={col} transparent opacity={0.5} side={THREE.DoubleSide} depthWrite={false} />
+      </mesh>
+      <Line points={[[0.7, 0.08, 0], [Math.max(0.7, P.ahead_m), 0.08, 0]]} color={col} lineWidth={2} transparent opacity={0.9} />
+      {P.obstacles.map((o, i) => {
+        const b = (-o.bearing_deg * Math.PI) / 180; const x = o.distance_m * Math.cos(b), z = o.distance_m * Math.sin(b);
+        const blocking = o.kind !== "RACK" && P.state !== "CLEAR" && o.distance_m <= P.ahead_m + 0.05;
+        const c = o.kind === "RACK" ? "#94a3b8" : blocking ? "#ef4444" : o.kind === "HUMAN" ? "#f97316" : "#fbbf24";
+        return (
+          <group key={i}>
+            <Line points={[[0, 0.1, 0], [x, 0.1, z]]} color={c} lineWidth={blocking ? 2 : 1} dashed={o.kind === "RACK"} dashSize={0.3} gapSize={0.2} transparent opacity={0.85} />
+            {o.kind !== "RACK" && <mesh position={[x, 0.1, z]}><sphereGeometry args={[0.12, 8, 8]} /><meshBasicMaterial color={c} /></mesh>}
+          </group>
+        );
+      })}
+    </group>
+  );
+}
+
+/** Robot's current A* path (grid -> world coordinates), thicker when selected; circle ring at destination */
+function RobotPath({ r, selected }: { r: RobotState; selected: boolean }) {
+  const pts = useMemo(() => {
+    if (r.path.length === 0 || r.path_index >= r.path.length) return null;
+    const y = (FLOOR_ELEV[r.floor] ?? 0) + (useStore.getState().activeFloor === "exploded" && r.floor === 2 ? 5 : 0) + 0.06;
+    const out: [number, number, number][] = [[r.position[0], y, r.position[2]]];
+    for (let i = r.path_index; i < r.path.length; i++) out.push([r.path[i][0] + 0.5, y, r.path[i][1] + 0.5]);
+    return out;
+  }, [r.path, r.path_index, r.position, r.floor]);
+  if (!pts) return null;
+  const end = pts[pts.length - 1];
+  const col = r.fsm === "GOING_TO_CHARGE" ? "#60a5fa" : r.load.current > 0 ? "#f59e0b" : "#22d3ee";
+  return (
+    <group>
+      <Line points={pts} color={selected ? "#ffffff" : col} lineWidth={selected ? 2.4 : 1.1} dashed dashSize={0.7} gapSize={0.4} transparent opacity={selected ? 1 : 0.5} />
+      <mesh position={[end[0], end[1] - 0.01, end[2]]} rotation-x={-Math.PI / 2}><ringGeometry args={[0.45, 0.65, 24]} /><meshBasicMaterial color={col} transparent opacity={0.85} /></mesh>
+    </group>
+  );
+}
+
+export function Robots({ lite = false }: { lite?: boolean }) {
+  const robots = useStore((s) => s.twin.robots);
+  const selected = useStore((s) => s.selectedRobot);
+  const select = useStore((s) => s.select);
+  const showLabels = useStore((s) => s.showLabels);
+  const showPaths = useStore((s) => s.showPaths);
+  const af = useStore((s) => s.activeFloor);
+  const activeFloor = lite || af === "exploded" ? "all" : af;
+  const visible = (r: RobotState) => activeFloor === "all" || r.floor === activeFloor || !!r.lift_id;
+  return (
+    <group>
+      {Object.values(robots).filter(visible).map((r) => (
+        <group key={r.id}>
+          <RobotMesh r={r} selected={r.id === selected} onSelect={() => select(r.id)} showLabel={showLabels && !lite} lite={lite} />
+          {showPaths && !lite && <RobotPath r={r} selected={r.id === selected} />}
+        </group>
+      ))}
+    </group>
+  );
+}

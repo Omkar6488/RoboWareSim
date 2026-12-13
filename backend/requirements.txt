@@ -1,0 +1,7 @@
+# Direct runtime dependencies (minor-version pinned). Full reproducible versions are in requirements.lock (used by Render / Docker).
+fastapi>=0.115,<0.142
+uvicorn[standard]>=0.30,<0.47
+pydantic>=2.7,<3
+websockets>=12,<18
+openai>=1.40,<4
+python-dotenv>=1.0,<2
