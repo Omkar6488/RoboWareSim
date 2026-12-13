@@ -489,6 +489,17 @@ class HeatmapLayer(_Base):
 # Simulation / Scenario
 # ─────────────────────────────────────────────────────────────
 
+DispatchStrategy = Literal["BALANCED", "NEAREST", "BATTERY_FIRST", "LOW_CONGESTION", "CUSTOM"]
+
+
+class DispatchWeights(_Base):
+    distance: float = Field(default=0.35, ge=0.0, le=1.0)
+    battery: float = Field(default=0.25, ge=0.0, le=1.0)
+    workload: float = Field(default=0.15, ge=0.0, le=1.0)
+    congestion: float = Field(default=0.15, ge=0.0, le=1.0)
+    health: float = Field(default=0.10, ge=0.0, le=1.0)
+
+
 class SimulationState(_Base):
     tick: int = 0
     tick_ms: int = 100
@@ -496,6 +507,10 @@ class SimulationState(_Base):
     mode: Literal["LIVE", "PAUSED", "WHATIF"] = "LIVE"
     seed: int = 42
     baseline_snapshot_id: Optional[str] = None
+    dispatch_strategy: DispatchStrategy = "BALANCED"
+    dispatch_weights: DispatchWeights = Field(default_factory=DispatchWeights)
+    fleet_size: int = Field(default=20, ge=5, le=40)
+    custom_blocked: list[list[int]] = Field(default_factory=list)
 
 
 class _Inj(_Base):
@@ -775,6 +790,28 @@ class CmdCopilotAsk(_Base):
     question: str = Field(min_length=1, max_length=500)
 
 
+class CmdSetDispatch(_Base):
+    type: Literal["SET_DISPATCH"] = "SET_DISPATCH"
+    strategy: DispatchStrategy
+    weights: Optional[DispatchWeights] = None
+
+
+class CmdSetFleetSize(_Base):
+    type: Literal["SET_FLEET_SIZE"] = "SET_FLEET_SIZE"
+    fleet_size: int = Field(ge=5, le=40)
+
+
+class CmdToggleCellBlock(_Base):
+    type: Literal["TOGGLE_CELL_BLOCK"] = "TOGGLE_CELL_BLOCK"
+    col: int = Field(ge=0, le=99)
+    row: int = Field(ge=0, le=69)
+    blocked: Optional[bool] = None
+
+
+class CmdClearLayoutEdits(_Base):
+    type: Literal["CLEAR_LAYOUT_EDITS"] = "CLEAR_LAYOUT_EDITS"
+
+
 class CopilotBody(_Base):
     """REST /api/copilot"""
     question: str = Field(min_length=1, max_length=500)
@@ -799,7 +836,8 @@ class SimControlBody(_Base):
 
 ClientMessage = Annotated[
     Union[CmdResync, CmdSimControl, CmdInject, CmdClearInjection, CmdCreateTask,
-          CmdAckAlert, CmdSelectRobot, CmdWhatIfRun, CmdCopilotAsk],
+          CmdAckAlert, CmdSelectRobot, CmdWhatIfRun, CmdCopilotAsk,
+          CmdSetDispatch, CmdSetFleetSize, CmdToggleCellBlock, CmdClearLayoutEdits],
     Field(discriminator="type"),
 ]
 

@@ -91,8 +91,40 @@ class RobotRt:
         self.lift_exit_phase: Optional[str] = None
 
 
+DISPATCH_PRESETS: dict[str, dict[str, float]] = {
+    "BALANCED": {"distance": 0.35, "battery": 0.25, "workload": 0.15, "congestion": 0.15, "health": 0.10},
+    "NEAREST": {"distance": 0.65, "battery": 0.10, "workload": 0.10, "congestion": 0.10, "health": 0.05},
+    "BATTERY_FIRST": {"distance": 0.20, "battery": 0.50, "workload": 0.10, "congestion": 0.10, "health": 0.10},
+    "LOW_CONGESTION": {"distance": 0.25, "battery": 0.15, "workload": 0.20, "congestion": 0.35, "health": 0.05},
+}
+WEIGHT_KEYS = ("distance", "battery", "workload", "congestion", "health")
+
+
+def normalize_dispatch_weights(raw: Optional[dict[str, float]]) -> dict[str, float]:
+    if not raw:
+        return dict(DISPATCH_PRESETS["BALANCED"])
+    vals = {k: max(0.0, float(raw.get(k, 0.0))) for k in WEIGHT_KEYS}
+    total = sum(vals.values())
+    if total <= 1e-9:
+        return dict(DISPATCH_PRESETS["BALANCED"])
+    return {k: round(vals[k] / total, 3) for k in WEIGHT_KEYS}
+
+
 class SimEngine:
-    def __init__(self, layout: dict[str, Any], seed: int = 42, initial_state: Optional[dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        layout: dict[str, Any],
+        seed: int = 42,
+        initial_state: Optional[dict[str, Any]] = None,
+        fleet_size: int = 20,
+        dispatch_strategy: str = "BALANCED",
+        dispatch_weights: Optional[dict[str, float]] = None,
+    ) -> None:
+        self._init_fleet_size = max(5, min(40, int(fleet_size)))
+        self._init_strategy = dispatch_strategy if dispatch_strategy in (*DISPATCH_PRESETS, "CUSTOM") else "BALANCED"
+        self._init_weights = normalize_dispatch_weights(
+            dispatch_weights if self._init_strategy == "CUSTOM" else DISPATCH_PRESETS.get(self._init_strategy, DISPATCH_PRESETS["BALANCED"])
+        )
         self.layout = layout
         self.grid: NavGrid = build_nav_grid(layout, 1)
         self.grids: dict[int, NavGrid] = {1: self.grid}
@@ -112,6 +144,7 @@ class SimEngine:
         self.task_seq = 3812; self.event_seq = 0; self.decision_seq = 0
         self.charger_busy: dict[str, Optional[str]] = {c["id"]: None for c in layout["charging_stations"]}
         self.blocked_zones: set[str] = set()
+        self.custom_blocked: set[tuple[int, int]] = set()
         self.congested_zones: dict[str, dict[str, float]] = {}   # zone → {level, until}
         self.pending_injections: list[dict[str, Any]] = []
         self.task_times: list[int] = []
@@ -120,6 +153,14 @@ class SimEngine:
         for r in self.state["robots"].values():   # Legacy snapshot compatibility
             r.setdefault("perception", {"state": "CLEAR", "ahead_m": SIM["LIDAR_RANGE"], "nearest_m": None, "obstacles": []})
             r.setdefault("floor", 1); r.setdefault("lift_id", None); r.setdefault("lift_stage", None)
+        sim_meta = self.state["sim"]
+        sim_meta.setdefault("dispatch_strategy", self._init_strategy)
+        sim_meta.setdefault("dispatch_weights", dict(self._init_weights))
+        sim_meta.setdefault("fleet_size", len(self.state["robots"]))
+        sim_meta.setdefault("custom_blocked", [])
+        for pair in sim_meta.get("custom_blocked", []):
+            if len(pair) == 2:
+                self.custom_blocked.add((int(pair[0]), int(pair[1])))
         if "lifts" not in self.state:
             self.state["lifts"] = self._initial_lifts()
         for L in self.state["lifts"].values():   # Legacy snapshot compatibility
@@ -142,23 +183,48 @@ class SimEngine:
             "until_tick": 0, "fault": False, "fault_remaining": 0, "trips": 0, "busy_ticks": 0, "wait_total_ticks": 0, "wait_n": 0,
         } for l in self.layout.get("lifts", [])}
 
+    def _make_robot(self, rid: str, x: float, z: float, heading: float = 0.0, floor: int = 1, battery: float = 95.0, health: Optional[int] = None) -> dict[str, Any]:
+        return {
+            "id": rid, "model": "AMR-L", "position": [math.floor(x) + 0.5, 0, math.floor(z) + 0.5], "heading": heading,
+            "floor": floor, "lift_id": None, "lift_stage": None,
+            "velocity": 0, "max_speed": SIM["MAX_SPEED"], "battery": battery, "status": "IDLE", "fsm": "IDLE",
+            "health": health if health is not None else 95 + math.floor(self.rng() * 5), "current_task_id": None, "destination": None, "path": [], "path_index": 0,
+            "load": {"current": 0, "capacity": 4}, "zone": None, "eta_s": None, "fsm_since_tick": 0,
+            "stats": {"distance_m": 0, "tasks_completed": 0, "energy_wh": 0, "busy_ticks": 0, "wait_ticks": 0},
+            "perception": {"state": "CLEAR", "ahead_m": SIM["LIDAR_RANGE"], "nearest_m": None, "obstacles": []},
+        }
+
+    def _find_free_spawn_cell(self, occupied: set[tuple[int, int]]) -> tuple[int, int]:
+        g = self.grid
+        for r in range(g.rows - 3, 2, -1):
+            base = r * g.cols
+            for c in range(3, g.cols - 3):
+                if g.cells[base + c] == 0 and (c, r) not in occupied:
+                    return (c, r)
+        return (5, 5)
+
     def _build_initial_state(self, seed: int) -> dict[str, Any]:
         L = self.layout
         robots: dict[str, Any] = {}
-        for sp in L["spawn"]["robots"]:
-            robots[sp["id"]] = {
-                "id": sp["id"], "model": "AMR-L", "position": [math.floor(sp["position"][0]) + 0.5, 0, math.floor(sp["position"][2]) + 0.5], "heading": sp["heading"],
-                "floor": sp.get("floor", 1), "lift_id": None, "lift_stage": None,
-                "velocity": 0, "max_speed": SIM["MAX_SPEED"], "battery": sp["battery"], "status": "IDLE", "fsm": "IDLE",
-                "health": 95 + math.floor(self.rng() * 5), "current_task_id": None, "destination": None, "path": [], "path_index": 0,
-                "load": {"current": 0, "capacity": 4}, "zone": None, "eta_s": None, "fsm_since_tick": 0,
-                "stats": {"distance_m": 0, "tasks_completed": 0, "energy_wh": 0, "busy_ticks": 0, "wait_ticks": 0},
-                "perception": {"state": "CLEAR", "ahead_m": SIM["LIDAR_RANGE"], "nearest_m": None, "obstacles": []},
-            }
+        spawns = L["spawn"]["robots"]
+        target_n = self._init_fleet_size
+        occupied: set[tuple[int, int]] = set()
+        for sp in spawns[:target_n]:
+            cx, cz = math.floor(sp["position"][0]), math.floor(sp["position"][2])
+            occupied.add((cx, cz))
+            robots[sp["id"]] = self._make_robot(sp["id"], sp["position"][0], sp["position"][2], sp["heading"], sp.get("floor", 1), sp["battery"])
+        for idx in range(len(spawns), target_n):
+            rid = f"R{idx + 1:02d}"
+            c, r = self._find_free_spawn_cell(occupied)
+            occupied.add((c, r))
+            robots[rid] = self._make_robot(rid, c + 0.5, r + 0.5, 0.0, 1, 90.0)
         n = len(robots)
         return {
             "schema_version": "1.0", "layout_id": L["id"],
-            "sim": {"tick": 0, "tick_ms": TH["TICK_MS"], "speed": 1, "mode": "LIVE", "seed": seed, "baseline_snapshot_id": None},
+            "sim": {
+                "tick": 0, "tick_ms": TH["TICK_MS"], "speed": 1, "mode": "LIVE", "seed": seed, "baseline_snapshot_id": None,
+                "dispatch_strategy": self._init_strategy, "dispatch_weights": dict(self._init_weights), "fleet_size": n, "custom_blocked": [],
+            },
             "robots": robots, "tasks": {}, "lifts": self._initial_lifts(),
             "zones": {z["id"]: {"id": z["id"], "status": "NORMAL", "robot_count": 0, "congestion": 0, "blocked_reason": None, "blocked_since_tick": None} for z in L["zones"]},
             "conveyors": {c["id"]: {"id": c["id"], "status": "RUNNING", "speed_mps": c["speed_mps"], "items_on_belt": 4, "throughput_per_min": 4} for c in L["conveyors"]},
@@ -189,6 +255,84 @@ class SimEngine:
                 setattr(new, k, copy.deepcopy(v))
         new.new_events = []
         return new
+
+    def set_dispatch_strategy(self, strategy: str, weights: Optional[dict[str, float]] = None) -> None:
+        S = self.state
+        strat = strategy if strategy in (*DISPATCH_PRESETS, "CUSTOM") else "BALANCED"
+        w = normalize_dispatch_weights(weights if strat == "CUSTOM" else DISPATCH_PRESETS[strat])
+        S["sim"]["dispatch_strategy"] = strat
+        S["sim"]["dispatch_weights"] = w
+        self.emit("AI_DECISION", "FLEET_MANAGER", "INFO", f"Dispatch strategy set to {strat} ({', '.join(f'{k}:{v}' for k, v in w.items())})")
+
+    def set_fleet_size(self, count: int) -> None:
+        S = self.state
+        target = max(5, min(40, int(count)))
+        cur = len(S["robots"])
+        if target == cur:
+            S["sim"]["fleet_size"] = target
+            return
+        if target < cur:
+            # Remove highest-ID robots first; re-queue any active tasks so nothing is orphaned
+            to_remove = sorted(S["robots"].keys(), reverse=True)[: cur - target]
+            for rid in to_remove:
+                r = S["robots"].pop(rid)
+                tid = r.get("current_task_id")
+                if tid and tid in S["tasks"]:
+                    t = S["tasks"][tid]
+                    if t["status"] in ("ASSIGNED", "IN_PROGRESS"):
+                        t["status"] = "WAITING"; t["assigned_robot"] = None; t["assigned_tick"] = None
+                for l in S["lifts"].values():
+                    if l.get("occupant") == rid: l["occupant"] = None
+                    if l.get("reserved_by") == rid: l["reserved_by"] = None
+                    for fl in ("1", "2"):
+                        if rid in l["queue"][fl]: l["queue"][fl].remove(rid)
+                for cid, holder in list(self.charger_busy.items()):
+                    if holder == rid: self.charger_busy[cid] = None
+                self.rt.pop(rid, None)
+        else:
+            occupied = {(math.floor(r["position"][0]), math.floor(r["position"][2])) for r in S["robots"].values() if r.get("floor", 1) == 1}
+            spawns = self.layout["spawn"]["robots"]
+            for idx in range(cur, target):
+                rid = f"R{idx + 1:02d}"
+                if rid in S["robots"]:
+                    continue
+                if idx < len(spawns):
+                    sp = spawns[idx]
+                    c, r = math.floor(sp["position"][0]), math.floor(sp["position"][2])
+                    if (c, r) in occupied:
+                        c, r = self._find_free_spawn_cell(occupied)
+                    heading, battery = sp["heading"], sp["battery"]
+                else:
+                    c, r = self._find_free_spawn_cell(occupied)
+                    heading, battery = 0.0, 90.0
+                occupied.add((c, r))
+                S["robots"][rid] = self._make_robot(rid, c + 0.5, r + 0.5, heading, 1, battery, health=97)
+                self.rt[rid] = RobotRt()
+        S["sim"]["fleet_size"] = len(S["robots"])
+        S["kpi"]["fleet"]["total"] = len(S["robots"])
+        self.emit("AI_DECISION", "FLEET_MANAGER", "INFO", f"Fleet size adjusted: {cur} -> {len(S['robots'])} AMRs")
+
+    def toggle_cell_block(self, col: int, row: int, blocked: Optional[bool] = None) -> None:
+        if not (0 <= col < self.grid.cols and 0 <= row < self.grid.rows):
+            return
+        cell = (col, row)
+        want = (cell not in self.custom_blocked) if blocked is None else bool(blocked)
+        if want:
+            self.custom_blocked.add(cell)
+            for r in self.state["robots"].values():
+                if r.get("floor", 1) == 1 and r["path"] and any((c[0], c[1]) == cell for c in r["path"][r["path_index"]:]):
+                    self._set_fsm(r, "OBSTACLE_DETECTED")
+        else:
+            self.custom_blocked.discard(cell)
+        self.state["sim"]["custom_blocked"] = [[c, r] for c, r in sorted(self.custom_blocked)]
+        self.emit("AI_DECISION", "USER", "INFO", f"Layout cell ({col},{row}) {'blocked' if want else 'unblocked'}")
+
+    def clear_layout_edits(self) -> None:
+        if not self.custom_blocked:
+            return
+        self.custom_blocked.clear()
+        self.state["sim"]["custom_blocked"] = []
+        self.emit("AI_DECISION", "USER", "INFO", "Custom layout blocks cleared")
 
     def inject(self, inj: dict[str, Any]) -> None:
         self.pending_injections.append(inj)
@@ -321,7 +465,7 @@ class SimEngine:
         if not waiting:
             return
         idle = [r for r in S["robots"].values() if r["fsm"] == "IDLE" and r["status"] not in ("OFFLINE", "ERROR") and r["battery"] > TH["BATTERY_WARNING"]]
-        weights = {"distance": 0.35, "battery": 0.25, "workload": 0.15, "congestion": 0.15, "health": 0.10}
+        weights = dict(S["sim"].get("dispatch_weights") or DISPATCH_PRESETS["BALANCED"])
         for task in waiting:
             if not idle:
                 return
@@ -1248,6 +1392,8 @@ class SimEngine:
 
     def _blocked_cells(self, self_id: str, floor: int) -> set[tuple[int, int]]:
         s = {(k[1], k[2]) for k, v in self.occupancy.items() if v != self_id and k[0] == floor}
+        if floor == 1 and self.custom_blocked:
+            s |= self.custom_blocked
         for zid in self.blocked_zones:
             z = next((zz for zz in self.layout["zones"] if zz["id"] == zid), None)
             if not z or z.get("floor", 1) != floor:

@@ -156,6 +156,9 @@ class TwinServer:
             if d:
                 out[rid] = d
             prev_sent[rid] = cur
+        for rid in [k for k in prev_sent if k not in self.engine.state["robots"]]:
+            out[rid] = None  # type: ignore[assignment]
+            del prev_sent[rid]
         return out
 
     def make_patch(self) -> dict[str, Any]:
@@ -212,6 +215,8 @@ class TwinServer:
         return {"type": "FULL", "state": S}
 
     WS_BUCKET = {"SIM_CONTROL": "mutate", "INJECT": "mutate", "CLEAR_INJECTION": "mutate", "CREATE_TASK": "mutate",
+                 "SET_DISPATCH": "mutate", "SET_FLEET_SIZE": "mutate",
+                 "TOGGLE_CELL_BLOCK": "mutate", "CLEAR_LAYOUT_EDITS": "mutate",
                  "COPILOT_ASK": "ai", "WHATIF_RUN": "whatif"}
 
     async def handle(self, ws: WebSocket, raw: str) -> None:
@@ -270,6 +275,20 @@ class TwinServer:
                 task["deadline_tick"] = eng.state["sim"]["tick"] + int(nt.deadline_s * 10)
         elif t == "ACK_ALERT":
             eng.ack_alert(msg.alert_id)
+        elif t == "SET_DISPATCH":
+            eng.set_dispatch_strategy(msg.strategy, msg.weights.model_dump() if msg.weights else None)
+            await self.broadcast({"type": "PATCH", "base_tick": eng.state["sim"]["tick"], "tick": eng.state["sim"]["tick"], "patch": {"sim": eng.state["sim"]}, "events": []})
+        elif t == "SET_FLEET_SIZE":
+            eng.set_fleet_size(msg.fleet_size)
+            patch = self.make_patch()
+            patch["kpi"] = eng.state["kpi"]
+            await self.broadcast({"type": "PATCH", "base_tick": eng.state["sim"]["tick"], "tick": eng.state["sim"]["tick"], "patch": patch, "events": []})
+        elif t == "TOGGLE_CELL_BLOCK":
+            eng.toggle_cell_block(msg.col, msg.row, msg.blocked)
+            await self.broadcast({"type": "PATCH", "base_tick": eng.state["sim"]["tick"], "tick": eng.state["sim"]["tick"], "patch": {"sim": eng.state["sim"]}, "events": []})
+        elif t == "CLEAR_LAYOUT_EDITS":
+            eng.clear_layout_edits()
+            await self.broadcast({"type": "PATCH", "base_tick": eng.state["sim"]["tick"], "tick": eng.state["sim"]["tick"], "patch": {"sim": eng.state["sim"]}, "events": []})
         elif t == "SELECT_ROBOT":
             pass
         elif t == "COPILOT_ASK":
@@ -315,7 +334,14 @@ class TwinServer:
     def reset(self, seed: int | None = None) -> None:
         if seed is not None:
             self.seed = seed
-        self.engine = SimEngine(self.layout, seed=self.seed)
+        prev_sim = self.engine.state["sim"]
+        self.engine = SimEngine(
+            self.layout,
+            seed=self.seed,
+            fleet_size=prev_sim.get("fleet_size", 20),
+            dispatch_strategy=prev_sim.get("dispatch_strategy", "BALANCED"),
+            dispatch_weights=prev_sim.get("dispatch_weights"),
+        )
         self.run_id = uuid.uuid4().hex[:8]
         self._prev = {}; self._prev_subsys = ""; self._prev_decision = ""; self._sent_decision = ""
         self.last_sent_tick = 0

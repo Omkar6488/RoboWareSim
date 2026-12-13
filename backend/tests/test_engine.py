@@ -209,3 +209,37 @@ def test_conveyor_end_equipment_blocked_and_lanes_wide():
             for x0, z0, x1, z1 in rects:
                 assert not (x0 + 0.1 < x < x1 - 0.1 and z0 + 0.1 < z < z1 - 0.1), \
                     f"{r['id']} inside obstacle at ({x:.2f},{z:.2f})"
+
+
+def test_dispatch_strategy_and_fleet_size():
+    L = load_layout()
+    e = SimEngine(L, seed=7)
+    assert len(e.state["robots"]) == 20
+    assert e.state["sim"]["dispatch_strategy"] == "BALANCED"
+
+    e.set_dispatch_strategy("NEAREST")
+    assert e.state["sim"]["dispatch_strategy"] == "NEAREST"
+    assert e.state["sim"]["dispatch_weights"]["distance"] == 0.65
+
+    e.set_dispatch_strategy("CUSTOM", {"distance": 2.0, "battery": 2.0, "workload": 0.0, "congestion": 0.0, "health": 0.0})
+    assert e.state["sim"]["dispatch_strategy"] == "CUSTOM"
+    assert abs(sum(e.state["sim"]["dispatch_weights"].values()) - 1.0) < 0.01
+
+    e.set_fleet_size(12)
+    assert len(e.state["robots"]) == 12
+    assert e.state["sim"]["fleet_size"] == 12
+
+    e.set_fleet_size(30)
+    assert len(e.state["robots"]) == 30
+    assert e.state["sim"]["fleet_size"] == 30
+    for _ in range(100):
+        e.step()
+    assert len(e.state["robots"]) == 30
+    assert e.state["recent_decisions"][0]["weights"] == e.state["sim"]["dispatch_weights"]
+
+    e.toggle_cell_block(50, 20, True)
+    assert [50, 20] in e.state["sim"]["custom_blocked"]
+    assert (50, 20) in e._blocked_cells("R01", 1)
+    e.clear_layout_edits()
+    assert e.state["sim"]["custom_blocked"] == []
+    assert (50, 20) not in e._blocked_cells("R01", 1)
