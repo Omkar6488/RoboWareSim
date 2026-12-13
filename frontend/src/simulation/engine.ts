@@ -13,6 +13,7 @@ import { buildNavGrid } from "../layout/navgrid";
 import type {
   TwinState, PerceivedObstacle, RobotState, TaskState, TwinEvent, AlertState, AiDecision, DecisionCandidate,
   GridCell, RobotFsmState, RobotStatus, EventType, Severity, TaskPriority, ScenarioInjection,
+  DispatchStrategy, DispatchWeights,
 } from "../schema/twin_state";
 import { THRESHOLDS } from "../schema/twin_state";
 import { astar, cellKey, cellCenter, isWalkable, nearestWalkable, toCell, type NavGrid } from "./astar";
@@ -106,7 +107,40 @@ interface RobotRt {
   liftBlockedTicks: number;
 }
 
-export interface EngineOptions { seed?: number; initialState?: TwinState }
+export const DISPATCH_PRESETS: Record<Exclude<DispatchStrategy, "CUSTOM">, DispatchWeights> = {
+  BALANCED: { distance: 0.35, battery: 0.25, workload: 0.15, congestion: 0.15, health: 0.10 },
+  NEAREST: { distance: 0.65, battery: 0.10, workload: 0.10, congestion: 0.10, health: 0.05 },
+  BATTERY_FIRST: { distance: 0.20, battery: 0.50, workload: 0.10, congestion: 0.10, health: 0.10 },
+  LOW_CONGESTION: { distance: 0.25, battery: 0.15, workload: 0.20, congestion: 0.35, health: 0.05 },
+};
+
+export function normalizeDispatchWeights(raw?: Partial<DispatchWeights> | null): DispatchWeights {
+  if (!raw) return { ...DISPATCH_PRESETS.BALANCED };
+  const vals: DispatchWeights = {
+    distance: Math.max(0, Number(raw.distance ?? 0)),
+    battery: Math.max(0, Number(raw.battery ?? 0)),
+    workload: Math.max(0, Number(raw.workload ?? 0)),
+    congestion: Math.max(0, Number(raw.congestion ?? 0)),
+    health: Math.max(0, Number(raw.health ?? 0)),
+  };
+  const total = vals.distance + vals.battery + vals.workload + vals.congestion + vals.health;
+  if (total <= 1e-9) return { ...DISPATCH_PRESETS.BALANCED };
+  return {
+    distance: Math.round((vals.distance / total) * 1000) / 1000,
+    battery: Math.round((vals.battery / total) * 1000) / 1000,
+    workload: Math.round((vals.workload / total) * 1000) / 1000,
+    congestion: Math.round((vals.congestion / total) * 1000) / 1000,
+    health: Math.round((vals.health / total) * 1000) / 1000,
+  };
+}
+
+export interface EngineOptions {
+  seed?: number;
+  initialState?: TwinState;
+  fleetSize?: number;
+  dispatchStrategy?: DispatchStrategy;
+  dispatchWeights?: DispatchWeights;
+}
 
 export class SimEngine {
   readonly layout: WarehouseLayout;
@@ -128,14 +162,23 @@ export class SimEngine {
   private decisionSeq = 0;
   private chargerBusy: Record<string, string | null> = {};
   private blockedZones = new Set<string>();
+  private customBlocked = new Set<string>();
   /** Injected traffic congestion: zone -> { level, until } */
   private congestedZones = new Map<string, { level: number; until: number }>();
   private pendingInjections: ScenarioInjection[] = [];
   private taskTimes: number[] = [];
   private onTime = 0; private completedCount = 0;
   private lastSeriesTick = 0;
+  private initFleetSize: number;
+  private initStrategy: DispatchStrategy;
+  private initWeights: DispatchWeights;
 
   constructor(layout: WarehouseLayout, opts: EngineOptions = {}) {
+    this.initFleetSize = Math.max(5, Math.min(40, Math.round(opts.fleetSize ?? 20)));
+    this.initStrategy = opts.dispatchStrategy ?? "BALANCED";
+    this.initWeights = normalizeDispatchWeights(
+      this.initStrategy === "CUSTOM" ? opts.dispatchWeights : DISPATCH_PRESETS[this.initStrategy],
+    );
     this.layout = layout;
     this.grid = buildNavGrid(layout, 1);
     this.grids = { 1: this.grid };
@@ -149,6 +192,11 @@ export class SimEngine {
     for (const c of layout.charging_stations) this.chargerBusy[c.id] = null;
     this.state = opts.initialState ? JSON.parse(JSON.stringify(opts.initialState)) : this.buildInitialState(seed);
     for (const r of Object.values(this.state.robots)) { if (!r.perception) r.perception = { state: "CLEAR", ahead_m: SIM.LIDAR_RANGE, nearest_m: null, obstacles: [] }; if (r.floor === undefined) r.floor = 1; if (r.lift_id === undefined) r.lift_id = null; if (r.lift_stage === undefined) r.lift_stage = null; }
+    if (!this.state.sim.dispatch_strategy) this.state.sim.dispatch_strategy = this.initStrategy;
+    if (!this.state.sim.dispatch_weights) this.state.sim.dispatch_weights = { ...this.initWeights };
+    if (this.state.sim.fleet_size === undefined) this.state.sim.fleet_size = Object.keys(this.state.robots).length;
+    if (!this.state.sim.custom_blocked) this.state.sim.custom_blocked = [];
+    for (const [c, r] of this.state.sim.custom_blocked) this.customBlocked.add(cellKey(c, r));
     if (!this.state.lifts) this.state.lifts = {};
     for (const id of Object.keys(this.state.robots)) this.rt[id] = { backingOff: false, resumePoint: null, dwell: 0, waitTicks: 0, target: null, goalLoc: null, phase: null, chargerId: null, idleTicks: 0, lastBatteryAlert: "NONE", frontId: null, frontDist: Infinity, lastPercEvent: -1e9, pending: null, liftId: null, liftExitPhase: null, plannedLiftId: null, liftStage: null, liftEnqueuedTick: 0, liftRetryTick: 0, liftExit: null, liftBlockedTicks: 0 };
     this.nextTaskTick = this.state.sim.tick + 10;
@@ -218,21 +266,50 @@ export class SimEngine {
   // ─────────────────────────────────────────────────────────
   // Initial state
   // ─────────────────────────────────────────────────────────
+  private makeRobot(id: string, x: number, z: number, heading = 0, floor = 1, battery = 95, health?: number): RobotState {
+    return {
+      id, model: "AMR-L", position: [Math.floor(x) + 0.5, 0, Math.floor(z) + 0.5], heading, velocity: 0, max_speed: SIM.MAX_SPEED, floor, lift_id: null, lift_stage: null,
+      battery, status: "IDLE", fsm: "IDLE", health: health ?? (95 + Math.floor(this.rng() * 5)), current_task_id: null, destination: null,
+      path: [], path_index: 0, load: { current: 0, capacity: 4 }, zone: null, eta_s: null, fsm_since_tick: 0,
+      stats: { distance_m: 0, tasks_completed: 0, energy_wh: 0, busy_ticks: 0, wait_ticks: 0 },
+      perception: { state: "CLEAR", ahead_m: SIM.LIDAR_RANGE, nearest_m: null, obstacles: [] },
+    };
+  }
+
+  private findFreeSpawnCell(occupied: Set<string>): [number, number] {
+    const g = this.grid;
+    for (let r = g.rows - 3; r > 2; r--) {
+      const base = r * g.cols;
+      for (let c = 3; c < g.cols - 3; c++) {
+        if (g.cells[base + c] === 0 && !occupied.has(`${c},${r}`)) return [c, r];
+      }
+    }
+    return [5, 5];
+  }
+
   private buildInitialState(seed: number): TwinState {
     const L = this.layout;
     const robots: Record<string, RobotState> = {};
-    for (const sp of L.spawn.robots) {
-      robots[sp.id] = {
-        id: sp.id, model: "AMR-L", position: [Math.floor(sp.position[0]) + 0.5, 0, Math.floor(sp.position[2]) + 0.5], heading: sp.heading, velocity: 0, max_speed: SIM.MAX_SPEED, floor: sp.floor ?? 1, lift_id: null, lift_stage: null,
-        battery: sp.battery, status: "IDLE", fsm: "IDLE", health: 95 + Math.floor(this.rng() * 5), current_task_id: null, destination: null,
-        path: [], path_index: 0, load: { current: 0, capacity: 4 }, zone: null, eta_s: null, fsm_since_tick: 0,
-        stats: { distance_m: 0, tasks_completed: 0, energy_wh: 0, busy_ticks: 0, wait_ticks: 0 },
-        perception: { state: "CLEAR", ahead_m: SIM.LIDAR_RANGE, nearest_m: null, obstacles: [] },
-      };
+    const spawns = L.spawn.robots;
+    const targetN = this.initFleetSize;
+    const occupied = new Set<string>();
+    for (const sp of spawns.slice(0, targetN)) {
+      const cx = Math.floor(sp.position[0]), cz = Math.floor(sp.position[2]);
+      occupied.add(`${cx},${cz}`);
+      robots[sp.id] = this.makeRobot(sp.id, sp.position[0], sp.position[2], sp.heading, sp.floor ?? 1, sp.battery);
+    }
+    for (let idx = spawns.length; idx < targetN; idx++) {
+      const rid = `R${String(idx + 1).padStart(2, "0")}`;
+      const [c, r] = this.findFreeSpawnCell(occupied);
+      occupied.add(`${c},${r}`);
+      robots[rid] = this.makeRobot(rid, c + 0.5, r + 0.5, 0, 1, 90);
     }
     return {
       schema_version: "1.0", layout_id: L.id,
-      sim: { tick: 0, tick_ms: THRESHOLDS.TICK_MS, speed: 1, mode: "LIVE", seed, baseline_snapshot_id: null },
+      sim: {
+        tick: 0, tick_ms: THRESHOLDS.TICK_MS, speed: 1, mode: "LIVE", seed, baseline_snapshot_id: null,
+        dispatch_strategy: this.initStrategy, dispatch_weights: { ...this.initWeights }, fleet_size: Object.keys(robots).length, custom_blocked: [],
+      },
       robots, tasks: {},
       lifts: Object.fromEntries((L.lifts ?? []).map((l) => [l.id, {
         id: l.id, state: "IDLE" as const, floor: 1, target_floor: null, y: 0,
@@ -260,6 +337,85 @@ export class SimEngine {
   // Public API
   // ─────────────────────────────────────────────────────────
   /** Inject scenario (shared by Phase 4 fault injection / Phase 6 What-if) */
+  setDispatchStrategy(strategy: DispatchStrategy, weights?: Partial<DispatchWeights>) {
+    const S = this.state;
+    const w = normalizeDispatchWeights(strategy === "CUSTOM" ? weights : DISPATCH_PRESETS[strategy]);
+    S.sim.dispatch_strategy = strategy;
+    S.sim.dispatch_weights = w;
+    this.emit("AI_DECISION", "FLEET_MANAGER", "INFO", `Dispatch strategy set to ${strategy} (${Object.entries(w).map(([k, v]) => `${k}:${v}`).join(", ")})`);
+  }
+
+  setFleetSize(count: number) {
+    const S = this.state;
+    const target = Math.max(5, Math.min(40, Math.round(count)));
+    const cur = Object.keys(S.robots).length;
+    if (target === cur) { S.sim.fleet_size = target; return; }
+    if (target < cur) {
+      const toRemove = Object.keys(S.robots).sort().reverse().slice(0, cur - target);
+      for (const rid of toRemove) {
+        const r = S.robots[rid];
+        delete S.robots[rid];
+        const tid = r.current_task_id;
+        if (tid && S.tasks[tid]) {
+          const t = S.tasks[tid];
+          if (t.status === "ASSIGNED" || t.status === "IN_PROGRESS") { t.status = "WAITING"; t.assigned_robot = null; t.assigned_tick = null; }
+        }
+        for (const l of Object.values(S.lifts)) {
+          if (l.occupant === rid) l.occupant = null;
+          if (l.reserved_by === rid) l.reserved_by = null;
+          for (const fl of ["1", "2"] as const) { const i = l.queue[fl].indexOf(rid); if (i >= 0) l.queue[fl].splice(i, 1); }
+        }
+        for (const [cid, holder] of Object.entries(this.chargerBusy)) if (holder === rid) this.chargerBusy[cid] = null;
+        delete this.rt[rid];
+      }
+    } else {
+      const occupied = new Set(Object.values(S.robots).filter((r) => (r.floor ?? 1) === 1).map((r) => `${Math.floor(r.position[0])},${Math.floor(r.position[2])}`));
+      const spawns = this.layout.spawn.robots;
+      for (let idx = cur; idx < target; idx++) {
+        const rid = `R${String(idx + 1).padStart(2, "0")}`;
+        if (S.robots[rid]) continue;
+        let c: number, r: number, heading = 0, battery = 90;
+        if (idx < spawns.length) {
+          const sp = spawns[idx];
+          c = Math.floor(sp.position[0]); r = Math.floor(sp.position[2]);
+          if (occupied.has(`${c},${r}`)) [c, r] = this.findFreeSpawnCell(occupied);
+          heading = sp.heading; battery = sp.battery;
+        } else {
+          [c, r] = this.findFreeSpawnCell(occupied);
+        }
+        occupied.add(`${c},${r}`);
+        S.robots[rid] = this.makeRobot(rid, c + 0.5, r + 0.5, heading, 1, battery, 97);
+        this.rt[rid] = { backingOff: false, resumePoint: null, dwell: 0, waitTicks: 0, target: null, goalLoc: null, phase: null, chargerId: null, idleTicks: 0, lastBatteryAlert: "NONE", frontId: null, frontDist: Infinity, lastPercEvent: -1e9, pending: null, liftId: null, liftExitPhase: null, plannedLiftId: null, liftStage: null, liftEnqueuedTick: 0, liftRetryTick: 0, liftExit: null, liftBlockedTicks: 0 };
+      }
+    }
+    S.sim.fleet_size = Object.keys(S.robots).length;
+    S.kpi.fleet.total = Object.keys(S.robots).length;
+    this.emit("AI_DECISION", "FLEET_MANAGER", "INFO", `Fleet size adjusted: ${cur} -> ${Object.keys(S.robots).length} AMRs`);
+  }
+
+  toggleCellBlock(col: number, row: number, blocked?: boolean) {
+    if (col < 0 || col >= this.grid.cols || row < 0 || row >= this.grid.rows) return;
+    const key = cellKey(col, row);
+    const want = blocked === undefined ? !this.customBlocked.has(key) : blocked;
+    if (want) {
+      this.customBlocked.add(key);
+      for (const r of Object.values(this.state.robots)) {
+        if ((r.floor ?? 1) === 1 && r.path.slice(r.path_index).some(([c, rr]) => c === col && rr === row)) this.setFsm(r, "OBSTACLE_DETECTED");
+      }
+    } else {
+      this.customBlocked.delete(key);
+    }
+    this.state.sim.custom_blocked = [...this.customBlocked].sort().map((k) => k.split(",").map(Number) as [number, number]);
+    this.emit("AI_DECISION", "USER", "INFO", `Layout cell (${col},${row}) ${want ? "blocked" : "unblocked"}`);
+  }
+
+  clearLayoutEdits() {
+    if (!this.customBlocked.size) return;
+    this.customBlocked.clear();
+    this.state.sim.custom_blocked = [];
+    this.emit("AI_DECISION", "USER", "INFO", "Custom layout blocks cleared");
+  }
+
   inject(inj: ScenarioInjection) {
     this.pendingInjections.push(inj);
     this.emit("SCENARIO_INJECTED", "USER", "INFO", `Scenario injected: ${inj.kind}${"zone_id" in inj ? " (Zone " + inj.zone_id + ")" : "robot_id" in inj ? " (" + inj.robot_id + ")" : "conveyor_id" in inj ? " (" + inj.conveyor_id + ")" : "camera_id" in inj ? " (" + inj.camera_id + ")" : ""}`);
@@ -344,7 +500,7 @@ export class SimEngine {
     const waiting = Object.values(S.tasks).filter((t) => t.status === "WAITING").sort((a, b) => prioRank[a.priority] - prioRank[b.priority] || a.created_tick - b.created_tick);
     if (!waiting.length) return;
     const idle = Object.values(S.robots).filter((r) => r.fsm === "IDLE" && r.status !== "OFFLINE" && r.status !== "ERROR" && r.battery > THRESHOLDS.BATTERY_WARNING);
-    const weights = { distance: 0.35, battery: 0.25, workload: 0.15, congestion: 0.15, health: 0.10 };
+    const weights: DispatchWeights = { ...(S.sim.dispatch_weights ?? DISPATCH_PRESETS.BALANCED) };
     for (const task of waiting) {
       if (!idle.length) return;
       const src = this.loc[task.source]; if (!src) { task.status = "FAILED"; continue; }
@@ -381,7 +537,7 @@ export class SimEngine {
       robot.current_task_id = task.id;
       this.rt[robot.id].plannedLiftId = liftPick[robot.id] ?? null;   // planTo prefers the audited lift when crossing floors
       this.setFsm(robot, "TASK_ASSIGNED");
-      const decision: AiDecision = { id: `D${++this.decisionSeq}`, tick: S.sim.tick, kind: "TASK_ASSIGNMENT", task_id: task.id, selected_robot: robot.id, candidates: cands.slice(0, 5), weights, narrative: null };
+      const decision: AiDecision = { id: `D${++this.decisionSeq}`, tick: S.sim.tick, kind: "TASK_ASSIGNMENT", task_id: task.id, selected_robot: robot.id, candidates: cands.slice(0, 5), weights: { ...weights } as unknown as Record<string, number>, narrative: null };
       S.recent_decisions.unshift(decision); if (S.recent_decisions.length > 50) S.recent_decisions.pop();
       this.emit("TASK_ASSIGNED", "FLEET_MANAGER", "INFO", `Task #${task.id} assigned to ${robot.id} (${best.distance_m}m, ${best.battery}%)`, { task_id: task.id, robot_id: robot.id });
     }
@@ -1166,6 +1322,7 @@ export class SimEngine {
     const s = new Set<string>();
     const pre = `${floor}:`;
     for (const [k, id] of this.occupancy) if (id !== selfId && k.startsWith(pre)) s.add(k.slice(pre.length));
+    if (floor === 1) for (const k of this.customBlocked) s.add(k);
     for (const zid of this.blockedZones) { const z = this.layout.zones.find((zz) => zz.id === zid); if (!z || (z.floor ?? 1) !== floor) continue; const xs = z.polygon.map((p) => p[0]), zs = z.polygon.map((p) => p[1]); for (let c = Math.floor(Math.min(...xs)); c < Math.max(...xs); c++) for (let r = Math.floor(Math.min(...zs)); r < Math.max(...zs); r++) s.add(cellKey(c, r)); }
     return s;
   }

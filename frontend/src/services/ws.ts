@@ -147,7 +147,10 @@ function applyPatch(prev: TwinState, msg: Patch): TwinState {
   if (p.recent_decisions) next.recent_decisions = p.recent_decisions as TwinState["recent_decisions"];
   if (p.robots) {
     const robots = { ...prev.robots };
-    for (const [id, d] of Object.entries(p.robots as Record<string, Partial<RobotState>>)) robots[id] = { ...robots[id], ...d } as RobotState;
+    for (const [id, d] of Object.entries(p.robots as Record<string, Partial<RobotState> | null>)) {
+      if (d === null) delete robots[id];
+      else robots[id] = { ...robots[id], ...d } as RobotState;
+    }
     next.robots = robots;
   }
   for (const key of COLLECTIONS) {

@@ -583,4 +583,31 @@ describe("building pillars & charging dock (round-9d)", () => {
     }
     throw new Error("second robot could not dock while first still charging (approach lane blocked)");
   }, 120000);
+
+  it("supports switching dispatch strategies, custom weights, and resizing the fleet (5-40 AMRs)", () => {
+    const e = new SimEngine(layout, { seed: 7 });
+    expect(Object.keys(e.state.robots).length).toBe(20);
+    expect(e.state.sim.dispatch_strategy).toBe("BALANCED");
+
+    e.setDispatchStrategy("BATTERY_FIRST");
+    expect(e.state.sim.dispatch_strategy).toBe("BATTERY_FIRST");
+    expect(e.state.sim.dispatch_weights?.battery).toBe(0.5);
+
+    e.setDispatchStrategy("CUSTOM", { distance: 3, battery: 1, workload: 0, congestion: 0, health: 0 });
+    expect(e.state.sim.dispatch_strategy).toBe("CUSTOM");
+    expect(e.state.sim.dispatch_weights?.distance).toBe(0.75);
+
+    e.setFleetSize(10);
+    expect(Object.keys(e.state.robots).length).toBe(10);
+    e.setFleetSize(28);
+    expect(Object.keys(e.state.robots).length).toBe(28);
+    for (let i = 0; i < 100; i++) e.step();
+    expect(Object.keys(e.state.robots).length).toBe(28);
+    expect(e.state.recent_decisions[0].weights).toEqual(e.state.sim.dispatch_weights);
+
+    e.toggleCellBlock(50, 20, true);
+    expect(e.state.sim.custom_blocked).toEqual([[50, 20]]);
+    e.clearLayoutEdits();
+    expect(e.state.sim.custom_blocked).toEqual([]);
+  });
 });

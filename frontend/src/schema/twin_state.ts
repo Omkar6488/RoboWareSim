@@ -438,6 +438,14 @@ export interface HeatmapLayer {
 // ─────────────────────────────────────────────────────────────
 
 export type SimMode = "LIVE" | "PAUSED" | "WHATIF";
+export type DispatchStrategy = "BALANCED" | "NEAREST" | "BATTERY_FIRST" | "LOW_CONGESTION" | "CUSTOM";
+export interface DispatchWeights {
+  distance: number;
+  battery: number;
+  workload: number;
+  congestion: number;
+  health: number;
+}
 
 export interface SimulationState {
   tick: number;
@@ -447,6 +455,10 @@ export interface SimulationState {
   seed: number;                       // Random seed for deterministic simulation
   /** Corresponding baseline snapshot id during What-if */
   baseline_snapshot_id: string | null;
+  dispatch_strategy?: DispatchStrategy;
+  dispatch_weights?: DispatchWeights;
+  fleet_size?: number;
+  custom_blocked?: [number, number][];
 }
 
 export type ScenarioInjection =
@@ -555,7 +567,11 @@ export type ClientMessage =
   | { type: "ACK_ALERT"; alert_id: AlertId }
   | { type: "SELECT_ROBOT"; robot_id: RobotId | null }           // Lets backend increase update frequency for this robot (optional)
   | { type: "WHATIF_RUN"; request: WhatIfRequest; request_id?: string }
-  | { type: "COPILOT_ASK"; request_id: string; question: string };
+  | { type: "COPILOT_ASK"; request_id: string; question: string }
+  | { type: "SET_DISPATCH"; strategy: DispatchStrategy; weights?: DispatchWeights }
+  | { type: "SET_FLEET_SIZE"; fleet_size: number }
+  | { type: "TOGGLE_CELL_BLOCK"; col: number; row: number; blocked?: boolean }
+  | { type: "CLEAR_LAYOUT_EDITS" };
 
 export type DeepPartial<T> = {
   [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K];

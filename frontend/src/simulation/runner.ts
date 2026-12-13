@@ -8,7 +8,7 @@ import { useEffect } from "react";
 import { SimEngine, SIM } from "./engine";
 import { layout, useStore } from "../state/store";
 import { wsConnect, wsDisconnect, wsSend } from "../services/ws";
-import type { ScenarioInjection, TaskPriority, TaskType } from "../schema/twin_state";
+import type { DispatchStrategy, DispatchWeights, ScenarioInjection, TaskPriority, TaskType } from "../schema/twin_state";
 
 let engine: SimEngine | null = null;
 export function getEngine(): SimEngine {
@@ -16,7 +16,13 @@ export function getEngine(): SimEngine {
   return engine;
 }
 export function resetEngine(seed?: number) {
-  engine = new SimEngine(layout, { seed: seed ?? useStore.getState().seed });
+  const prevSim = engine?.state.sim;
+  engine = new SimEngine(layout, {
+    seed: seed ?? useStore.getState().seed,
+    fleetSize: prevSim?.fleet_size ?? 20,
+    dispatchStrategy: prevSim?.dispatch_strategy ?? "BALANCED",
+    dispatchWeights: prevSim?.dispatch_weights,
+  });
   useStore.getState().setTwin(engine.snapshot());
   return engine;
 }
@@ -52,6 +58,26 @@ export const simControl = {
   ackAlert(alert_id: string) {
     const st = useStore.getState();
     if (st.source === "online") wsSend({ type: "ACK_ALERT", alert_id }); else getEngine().ackAlert(alert_id);
+  },
+  setDispatch(strategy: DispatchStrategy, weights?: DispatchWeights) {
+    const st = useStore.getState();
+    if (st.source === "online") wsSend({ type: "SET_DISPATCH", strategy, weights });
+    else { const eng = getEngine(); eng.setDispatchStrategy(strategy, weights); st.setTwin(eng.snapshot()); }
+  },
+  setFleetSize(fleet_size: number) {
+    const st = useStore.getState();
+    if (st.source === "online") wsSend({ type: "SET_FLEET_SIZE", fleet_size });
+    else { const eng = getEngine(); eng.setFleetSize(fleet_size); st.setTwin(eng.snapshot()); }
+  },
+  toggleCellBlock(col: number, row: number, blocked?: boolean) {
+    const st = useStore.getState();
+    if (st.source === "online") wsSend({ type: "TOGGLE_CELL_BLOCK", col, row, blocked });
+    else { const eng = getEngine(); eng.toggleCellBlock(col, row, blocked); st.setTwin(eng.snapshot()); }
+  },
+  clearLayoutEdits() {
+    const st = useStore.getState();
+    if (st.source === "online") wsSend({ type: "CLEAR_LAYOUT_EDITS" });
+    else { const eng = getEngine(); eng.clearLayoutEdits(); st.setTwin(eng.snapshot()); }
   },
 };
 
